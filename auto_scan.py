@@ -3,6 +3,7 @@ from collections import deque
 import ipaddress
 import shutil
 import subprocess
+import time
 
 import nginx_fingerprint
 from service_scan import scan_services
@@ -42,15 +43,12 @@ def certificate_names(pem):
 
 def scan(ip, report, folder, ports, hostname, timeout, rate, record, save):
     # Local import keeps the legacy/manual engine callable without a circular import.
-    from ip_recon import DEFAULT_PORTS, Pace, tcp_scan, web_probe, normalize_hostname, parse_ports
+    from ip_recon import Pace, tcp_scan, web_probe, normalize_hostname
+    from port_plan import plan
     pace = Pace(rate)
-    selected_ports = set(ports)
-    priority = parse_ports(DEFAULT_PORTS) + [o['value'] for o in report['observations']
-        if o.get('kind') == 'reported_port' and isinstance(o.get('value'), int)]
-    priority = list(dict.fromkeys(p for p in priority if p in selected_ports))
-    ports = priority + sorted(selected_ports - set(priority))
+    ports, profile = plan(report['observations'], ports)
     coverage = report['coverage']
-    coverage.update(automatic=True, domain_limit=MAX_HOSTS, domain_limit_reached=False,
+    coverage.update(requested_ports=ports, port_profile=profile, automatic=True, domain_limit=MAX_HOSTS, domain_limit_reached=False,
                     tcp_ports_completed=0, web_protocols=['http', 'https'],
                     unclassified_endpoints=[], certificate_errors=[], web_phase='pending')
     report['domain_candidates'] = []
@@ -92,15 +90,17 @@ def scan(ip, report, folder, ports, hostname, timeout, rate, record, save):
         add_host(name, source)
     print(f"Автоматично: {len(ports)} TCP-портів, {len(hosts)} доменних кандидатів; ціль {ip}.", flush=True)
     save()
+    last_progress = time.monotonic()
     for count, item in enumerate(tcp_scan(ip, ports, timeout, pace, workers=64), 1):
         report['tcp'].append(item)
         coverage['tcp_ports_completed'] = count
         record('tcp', item)
         if item['state'] == 'open':
             print(f"{item['port']}/tcp: open", flush=True)
-        if count % 256 == 0:
+        if time.monotonic() - last_progress >= 30:
             print(f"TCP: {count}/{len(ports)}", flush=True)
             save()
+            last_progress = time.monotonic()
     save()
     open_ports = sorted(p['port'] for p in report['tcp'] if p['state'] == 'open')
     print(f"TCP завершено. Відкрито {len(open_ports)}; перевірка сервісів і вебвідповідей…", flush=True)

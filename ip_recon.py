@@ -1,6 +1,6 @@
 """Single-IP evidence collection with bounded requests and explicit coverage."""
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import hashlib
 import http.client
 import ipaddress
@@ -169,15 +169,29 @@ def tcp_probe(ip, port, timeout):
 
 
 def tcp_scan(ip, ports, timeout, pace, workers=16):
-    # Bounded batches avoid queuing 65,535 futures and bound cancellation latency.
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for offset in range(0, len(ports), workers):
-            pending = []
-            for port in ports[offset:offset + workers]:
+    # Refill each free slot; a slow connection must not hold up a whole batch.
+    remaining = iter(ports)
+    pool = ThreadPoolExecutor(max_workers=workers)
+    pending = set()
+    try:
+        exhausted = False
+        while pending or not exhausted:
+            while len(pending) < workers and not exhausted:
+                try:
+                    port = next(remaining)
+                except StopIteration:
+                    exhausted = True
+                    break
                 pace.wait()
-                pending.append(pool.submit(tcp_probe, ip, port, timeout))
-            for future in as_completed(pending):
-                yield future.result()
+                pending.add(pool.submit(tcp_probe, ip, port, timeout))
+            if pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield future.result()
+    finally:
+        for future in pending:
+            future.cancel()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def web_probe(ip, port, hostname, timeout, tls=False, *, method="GET", path="/", include_body=False):
@@ -225,33 +239,8 @@ def atomic_json(path, value):
 
 def save_report(folder, report):
     atomic_json(folder / "inventory.json", report)
-    lines = [f"Origin IP: {report['ip']} (IPv{report['ip_version']})", f"Status: {report['status']}",
-             "Historical associations/CVEs are unverified; IP input does not prove origin ownership.", "", "Sources:"]
-    for source in report["sources"]:
-        lines.append(f"- {source['source']}: {source['status']} {source.get('reason', '')}")
-    if report["coverage"].get("automatic"):
-        lines += ["", "Automatic coverage:", json.dumps(report["coverage"], ensure_ascii=True),
-                  "", "Domain candidates (association unverified):"]
-        for candidate in report.get("domain_candidates", []):
-            lines.append(json.dumps(candidate, ensure_ascii=True))
-        lines.append("Certificate wildcards: " + json.dumps(report.get("certificate_wildcards", []), ensure_ascii=True))
-    lines += ["", "Observations:"]
-    for item in report["observations"]:
-        value = json.dumps(item["value"], ensure_ascii=True)
-        lines.append(f"- {item['kind']} [{item['source']}]: {value[:2000]}")
-    lines += ["", "Direct TCP checks:"]
-    for item in report["tcp"]:
-        lines.append(f"- {item['port']}/tcp: {item['state']}")
-    lines += ["", "HTTP/TLS:"]
-    for item in report["web"]:
-        lines.append(json.dumps(item, ensure_ascii=True))
-    if report.get("service_scan"):
-        lines += ["", "Nmap service detection:", json.dumps(report["service_scan"], ensure_ascii=True)]
-    if report.get("nginx_fingerprints"):
-        lines += ["", "nginx fingerprints:"]
-        for fingerprint in report["nginx_fingerprints"]:
-            lines.append(json.dumps({k: v for k, v in fingerprint.items() if k != "probes"}, ensure_ascii=True))
-    (folder / "inventory.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    from reporting import render
+    (folder / "inventory.txt").write_text(render(report), encoding="utf-8")
 
 
 def run(ip, results, source_names=None, active=False, ports=None, hostname=None,
@@ -284,6 +273,8 @@ def run(ip, results, source_names=None, active=False, ports=None, hostname=None,
                 evidence.write(json.dumps({"type": kind, **item}, ensure_ascii=False) + "\n")
                 evidence.flush()
 
+            if selected:
+                print("Збір даних зовнішніх джерел…", flush=True)
             for source in selected:
                 item = collect_source(source, ip, timeout, pace)
                 try:
@@ -293,10 +284,10 @@ def run(ip, results, source_names=None, active=False, ports=None, hostname=None,
                 record("source", item)
                 report["sources"].append({k: v for k, v in item.items() if k != "data"})
                 save_report(folder, report)
-                print(f"{source.name}: {item['status']}", flush=True)
+
             if active and automatic:
                 from auto_scan import scan as auto_scan
-                auto_incomplete = auto_scan(ip, report, folder, ports or [], hostname, timeout, rate,
+                auto_incomplete = auto_scan(ip, report, folder, ports, hostname, timeout, rate,
                                             record, lambda: save_report(folder, report))
             elif active:
                 for count, item in enumerate(tcp_scan(ip, ports or [], timeout, pace), 1):
@@ -352,5 +343,7 @@ def run(ip, results, source_names=None, active=False, ports=None, hostname=None,
     finally:
         report.update(finished_at=now(), exit_code=code)
         save_report(folder, report)
-    print(f"Статус: {report['status']}. Звіт: {folder / 'inventory.txt'}", flush=True)
+    from reporting import render
+    print("\n" + render(report), end="", flush=True)
+    print(f"Звіт: {folder / 'inventory.txt'}", flush=True)
     return code

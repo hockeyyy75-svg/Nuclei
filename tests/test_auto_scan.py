@@ -12,12 +12,12 @@ import ip_recon
 
 
 class AutoTests(unittest.TestCase):
-    def test_ip_only_enables_all_phases_and_all_tcp_ports(self):
+    def test_ip_only_enables_all_phases_with_automatic_port_plan(self):
         with patch('app.run', return_value=0) as run:
             self.assertEqual(app.main(['127.0.0.1']), 0)
         args = run.call_args.args
         self.assertTrue(args[3])
-        self.assertEqual(args[4], list(range(1, 65536)))
+        self.assertIsNone(args[4])
         self.assertTrue(args[10])
         self.assertTrue(args[11])
         self.assertTrue(run.call_args.kwargs['automatic'])

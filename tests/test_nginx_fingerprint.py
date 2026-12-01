@@ -104,7 +104,7 @@ class ProbesTests(unittest.TestCase):
             self.assertEqual(result['version_candidates'][0]['version'], '1.24.0')
             evidence = [json.loads(x) for x in (folder / 'evidence.jsonl').read_text().splitlines()]
             self.assertEqual(sum(x['type'] == 'nginx_probe' for x in evidence), 4)
-            self.assertIn('nginx fingerprints:', (folder / 'inventory.txt').read_text())
+            self.assertIn('nginx:', (folder / 'inventory.txt').read_text())
 
     def test_root_429_stops_extra_probes(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()), \
